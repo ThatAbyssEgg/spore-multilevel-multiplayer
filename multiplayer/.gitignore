@@ -1,0 +1,10 @@
+analysis/
+build/
+.venv/
+logs/
+third_party/
+*.exe
+*.bin
+*.pdb
+*.dll
+*.dmp
