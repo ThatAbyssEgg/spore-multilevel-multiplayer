@@ -80,12 +80,17 @@ bool NetManager::StartHost(uint16_t port, const std::string& playerName) {
     }
 
     role_ = NetRole::Host;
+    isDedicatedServer_ = false;
     port_ = port;
     localPlayerId_ = 1;
     nextPlayerId_ = 2;
+    worldAuthorityPlayerId_ = 1;
     ++sessionGen_;
+    ++roomGen_;
     localName_ = playerName.empty() ? "Host" : playerName;
     remoteAddr_ = "0.0.0.0:" + std::to_string(port);
+    currentRoomId_ = "local";
+    currentPlanetName_ = "Local Host";
     lastError_.clear();
     LogMsg("[Net] Hosting on UDP port %u as '%s' (playerId=1)", port, localName_.c_str());
     return true;
@@ -124,14 +129,26 @@ bool NetManager::Connect(const std::string& host, uint16_t port, const std::stri
         LogMsg("[Net] %s", lastError_.c_str());
         return false;
     }
+    enet_peer_ping_interval(serverPeer_, 500);
+    enet_peer_timeout(serverPeer_, 16, 3000, 6000);
 
     role_ = NetRole::Client;
+    isDedicatedServer_ = false;
+    serverHasGalaxyTemplate_ = false;
+    serverGalaxyHash_ = 0;
+    serverGalaxyPlanetCount_ = 0;
     port_ = port;
     localPlayerId_ = 0;
+    worldAuthorityPlayerId_ = 0;
     clientWelcomed_ = false;
     ++sessionGen_;
+    ++roomGen_;
     localName_ = playerName.empty() ? "Player" : playerName;
     remoteAddr_ = host + ":" + std::to_string(port);
+    currentRoomId_.clear();
+    currentPlanetName_.clear();
+    clientKnownPeers_.clear();
+    clientKnownRooms_.clear();
     lastError_.clear();
     LogMsg("[Net] Connecting to %s as '%s'...", remoteAddr_.c_str(), localName_.c_str());
     return true;
@@ -140,6 +157,30 @@ bool NetManager::Connect(const std::string& host, uint16_t port, const std::stri
 void NetManager::Disconnect() {
     std::lock_guard<std::mutex> lock(mutex_);
     DisconnectLocked();
+}
+
+void NetManager::DisconnectForProcessExit() {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return;
+    }
+    DisconnectLocked();
+}
+
+bool NetManager::JoinRoom(const std::string& roomId, const std::string& planetName, uint32_t planetKey) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!host_ || role_ != NetRole::Client || !serverPeer_ || !clientWelcomed_) {
+        return false;
+    }
+
+    PktJoinRoom pkt{};
+    pkt.hdr = MakeHeader(PacketType::JoinRoom);
+    CopyStrFixed(pkt.roomId, kMaxRoomIdLen, roomId);
+    CopyStrFixed(pkt.planetName, kMaxPlanetNameLen, planetName);
+    pkt.planetKey = planetKey;
+
+    ENetPacket* ep = enet_packet_create(&pkt, sizeof(pkt), ENET_PACKET_FLAG_RELIABLE);
+    return enet_peer_send(serverPeer_, 0, ep) == 0;
 }
 
 void NetManager::DisconnectLocked() {
@@ -154,6 +195,7 @@ void NetManager::DisconnectLocked() {
     }
     hostPeers_.clear();
     clientKnownPeers_.clear();
+    clientKnownRooms_.clear();
     if (host_) {
         enet_host_destroy(host_);
         host_ = nullptr;
@@ -163,8 +205,16 @@ void NetManager::DisconnectLocked() {
     }
     role_ = NetRole::Offline;
     clientWelcomed_ = false;
+    isDedicatedServer_ = false;
+    serverHasGalaxyTemplate_ = false;
+    serverGalaxyHash_ = 0;
+    serverGalaxyPlanetCount_ = 0;
     localPlayerId_ = 0;
+    worldAuthorityPlayerId_ = 0;
+    currentRoomId_.clear();
+    currentPlanetName_.clear();
     ++sessionGen_;
+    ++roomGen_;
     incomingStates_.clear();
     incomingDespawns_.clear();
     incomingDamages_.clear();
@@ -174,6 +224,7 @@ void NetManager::DisconnectLocked() {
     incomingWorldSnapshots_.clear();
     incomingWorldDespawns_.clear();
     incomingWorldInteracts_.clear();
+    incomingGalaxyTemplates_.clear();
 }
 
 void NetManager::Poll() {
@@ -187,6 +238,8 @@ void NetManager::Poll() {
         switch (ev.type) {
             case ENET_EVENT_TYPE_CONNECT: {
                 if (role_ == NetRole::Host) {
+                    enet_peer_ping_interval(ev.peer, 500);
+                    enet_peer_timeout(ev.peer, 16, 3000, 6000);
                     PeerSlot slot;
                     slot.peer = ev.peer;
                     slot.playerId = nextPlayerId_++;
@@ -273,8 +326,18 @@ void NetManager::HandleReceive(ENetPeer* from, const uint8_t* data, size_t len) 
             w.hdr = MakeHeader(PacketType::Welcome);
             w.assignedPlayerId = pid;
             w.worldSeed = 0;
+            w.isDedicatedServer = 0;
             ENetPacket* wp = enet_packet_create(&w, sizeof(w), ENET_PACKET_FLAG_RELIABLE);
             enet_peer_send(from, 0, wp);
+
+            PktRoomState rs{};
+            rs.hdr = MakeHeader(PacketType::RoomState);
+            CopyStrFixed(rs.roomId, kMaxRoomIdLen, currentRoomId_.empty() ? "local" : currentRoomId_);
+            CopyStrFixed(rs.planetName, kMaxPlanetNameLen, currentPlanetName_.empty() ? "Local Host" : currentPlanetName_);
+            rs.worldAuthorityPlayerId = 1;
+            rs.isDedicatedServer = 0;
+            ENetPacket* rsp = enet_packet_create(&rs, sizeof(rs), ENET_PACKET_FLAG_RELIABLE);
+            enet_peer_send(from, 0, rsp);
 
             LogMsg("[Net] Hello from '%s' -> Welcome(id=%u)", pname.c_str(), pid);
             BroadcastPeerListLocked();
@@ -407,8 +470,86 @@ void NetManager::HandleReceive(ENetPeer* from, const uint8_t* data, size_t len) 
             PktWelcome w{};
             std::memcpy(&w, data, sizeof(w));
             localPlayerId_ = w.assignedPlayerId;
+            isDedicatedServer_ = (w.isDedicatedServer != 0);
             clientWelcomed_ = true;
-            LogMsg("[Net] Received Welcome: assigned playerId=%u", localPlayerId_);
+            if (!isDedicatedServer_) {
+                worldAuthorityPlayerId_ = 1;
+                if (currentRoomId_ != "local") {
+                    currentRoomId_ = "local";
+                    currentPlanetName_ = "Local Host";
+                    ++roomGen_;
+                }
+            }
+            LogMsg("[Net] Received Welcome: assigned playerId=%u dedicated=%d",
+                   localPlayerId_, isDedicatedServer_ ? 1 : 0);
+        } else if (type == PacketType::RoomState && len >= sizeof(PktRoomState)) {
+            PktRoomState rs{};
+            std::memcpy(&rs, data, sizeof(rs));
+            const std::string newRoom = ReadStrFixed(rs.roomId, kMaxRoomIdLen);
+            const std::string newPlanet = ReadStrFixed(rs.planetName, kMaxPlanetNameLen);
+            const bool roomChanged = (newRoom != currentRoomId_);
+            currentRoomId_ = newRoom;
+            currentPlanetName_ = newPlanet;
+            worldAuthorityPlayerId_ = rs.worldAuthorityPlayerId;
+            isDedicatedServer_ = (rs.isDedicatedServer != 0);
+            if (roomChanged) {
+                ++roomGen_;
+                incomingStates_.clear();
+                incomingDespawns_.clear();
+                incomingDamages_.clear();
+                incomingDeaths_.clear();
+                incomingWorldSnapshots_.clear();
+                incomingWorldDespawns_.clear();
+                incomingWorldInteracts_.clear();
+                LogMsg("[Net] Entered room '%s' (planet='%s', authority=P#%u)",
+                       currentRoomId_.c_str(), currentPlanetName_.c_str(), worldAuthorityPlayerId_);
+            } else {
+                LogMsg("[Net] Room '%s' authority -> P#%u",
+                       currentRoomId_.c_str(), worldAuthorityPlayerId_);
+            }
+        } else if (type == PacketType::RoomList && len >= sizeof(PktRoomList)) {
+            PktRoomList rl{};
+            std::memcpy(&rl, data, sizeof(rl));
+            const size_t needed = sizeof(PktRoomList) + static_cast<size_t>(rl.count) * sizeof(RoomListEntry);
+            if (len < needed) return;
+
+            clientKnownRooms_.clear();
+            const uint8_t* ptr = data + sizeof(PktRoomList);
+            for (uint16_t i = 0; i < rl.count; ++i) {
+                RoomListEntry e{};
+                std::memcpy(&e, ptr + i * sizeof(RoomListEntry), sizeof(e));
+                RoomInfo info;
+                info.roomId = ReadStrFixed(e.roomId, kMaxRoomIdLen);
+                info.planetName = ReadStrFixed(e.planetName, kMaxPlanetNameLen);
+                info.starKey = e.starKey;
+                info.worldAuthorityPlayerId = e.worldAuthorityPlayerId;
+                info.hostName = ReadStrFixed(e.hostName, kMaxPlayerNameLen);
+                info.playerNamesPreview = ReadStrFixed(e.playerNamesPreview, kMaxPlayerPreviewLen);
+                info.playerCount = e.playerCount;
+                info.maxPlayers = (e.maxPlayers > 0) ? e.maxPlayers : 32;
+                clientKnownRooms_.push_back(std::move(info));
+            }
+        } else if (type == PacketType::GalaxyTemplateMeta && len >= sizeof(PktGalaxyTemplateMeta)) {
+            PktGalaxyTemplateMeta meta{};
+            std::memcpy(&meta, data, sizeof(meta));
+            serverHasGalaxyTemplate_ = (meta.hasTemplate != 0);
+            serverGalaxyHash_ = meta.galaxyHash;
+            serverGalaxyPlanetCount_ = meta.planetCount;
+            LogMsg("[Net] GalaxyTemplateMeta: has=%u hash=0x%08x planets=%u bytes=%u",
+                   meta.hasTemplate, meta.galaxyHash, meta.planetCount, meta.totalBytes);
+        } else if (type == PacketType::GalaxyTemplateData && len >= sizeof(PktGalaxyTemplateDataHeader)) {
+            PktGalaxyTemplateDataHeader dh{};
+            std::memcpy(&dh, data, sizeof(dh));
+            if (dh.dataSize == 0 || dh.dataSize > kMaxGalaxyTemplateBytes ||
+                len < sizeof(PktGalaxyTemplateDataHeader) + dh.dataSize) {
+                return;
+            }
+            IncomingGalaxyTemplate tmpl;
+            tmpl.galaxyHash = dh.galaxyHash;
+            tmpl.planetCount = dh.planetCount;
+            tmpl.bytes.assign(data + sizeof(PktGalaxyTemplateDataHeader),
+                              data + sizeof(PktGalaxyTemplateDataHeader) + dh.dataSize);
+            incomingGalaxyTemplates_.push_back(std::move(tmpl));
         } else if (type == PacketType::PeerList && len >= sizeof(PktPeerList)) {
             PktPeerList pl{};
             std::memcpy(&pl, data, sizeof(pl));
@@ -504,6 +645,10 @@ void NetManager::HandleReceive(ENetPeer* from, const uint8_t* data, size_t len) 
             PktWorldDespawn wd{};
             std::memcpy(&wd, data, sizeof(wd));
             incomingWorldDespawns_.push_back(wd);
+        } else if (type == PacketType::WorldInteract && len >= sizeof(PktWorldInteract)) {
+            PktWorldInteract wi{};
+            std::memcpy(&wi, data, sizeof(wi));
+            incomingWorldInteracts_.push_back(wi);
         }
     }
 }
@@ -791,8 +936,13 @@ void NetManager::DrainIncomingAssetEvents(std::vector<PktCellAssetRequest>& requ
 
 bool NetManager::SendWorldSnapshot(uint32_t seq, int32_t hostLevelPoints, float hostExtentHalf, const std::vector<WorldEntityEntry>& entities) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!host_ || role_ != NetRole::Host) return false;
-    if (hostPeers_.empty()) return true;
+    if (!host_ || role_ == NetRole::Offline) return false;
+
+    const bool isHost = (role_ == NetRole::Host);
+    const bool isServerAuth = (role_ == NetRole::Client && serverPeer_ && clientWelcomed_ &&
+                               localPlayerId_ != 0 && localPlayerId_ == worldAuthorityPlayerId_);
+    if (!isHost && !isServerAuth) return false;
+    if (isHost && hostPeers_.empty()) return true;
 
     const uint16_t count = static_cast<uint16_t>(
         (std::min)(entities.size(), static_cast<size_t>(kMaxWorldEntitiesPerSnapshot)));
@@ -812,22 +962,33 @@ bool NetManager::SendWorldSnapshot(uint32_t seq, int32_t hostLevelPoints, float 
     }
 
     ENetPacket* ep = enet_packet_create(buf.data(), buf.size(), 0);
-    enet_host_broadcast(host_, 1, ep);
-    return true;
+    if (isHost) {
+        enet_host_broadcast(host_, 1, ep);
+        return true;
+    }
+    return enet_peer_send(serverPeer_, 1, ep) == 0;
 }
 
 bool NetManager::SendWorldDespawn(uint32_t netId, uint8_t reason) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!host_ || role_ != NetRole::Host) return false;
-    if (hostPeers_.empty()) return true;
+    if (!host_ || role_ == NetRole::Offline) return false;
+
+    const bool isHost = (role_ == NetRole::Host);
+    const bool isServerAuth = (role_ == NetRole::Client && serverPeer_ && clientWelcomed_ &&
+                               localPlayerId_ != 0 && localPlayerId_ == worldAuthorityPlayerId_);
+    if (!isHost && !isServerAuth) return false;
+    if (isHost && hostPeers_.empty()) return true;
 
     PktWorldDespawn wd{};
     wd.hdr = MakeHeader(PacketType::WorldDespawn);
     wd.netId = netId;
     wd.reason = reason;
     ENetPacket* ep = enet_packet_create(&wd, sizeof(wd), ENET_PACKET_FLAG_RELIABLE);
-    enet_host_broadcast(host_, 0, ep);
-    return true;
+    if (isHost) {
+        enet_host_broadcast(host_, 0, ep);
+        return true;
+    }
+    return enet_peer_send(serverPeer_, 0, ep) == 0;
 }
 
 bool NetManager::SendWorldInteract(const PktWorldInteract& pkt) {
@@ -861,9 +1022,49 @@ void NetManager::DrainIncomingWorldEvents(std::vector<IncomingWorldSnapshot>& sn
     interacts.swap(incomingWorldInteracts_);
 }
 
+bool NetManager::UploadGalaxyTemplate(uint32_t galaxyHash, uint16_t planetCount, const void* bytes, uint32_t size) {
+    if (!bytes || size == 0 || size > kMaxGalaxyTemplateBytes) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!host_ || role_ != NetRole::Client || !serverPeer_ || !clientWelcomed_) return false;
+
+    std::vector<uint8_t> buf(sizeof(PktGalaxyTemplateDataHeader) + size);
+    PktGalaxyTemplateDataHeader dh{};
+    dh.hdr = MakeHeader(PacketType::GalaxyTemplateData);
+    dh.galaxyHash = galaxyHash;
+    dh.planetCount = planetCount;
+    dh.dataSize = size;
+    std::memcpy(buf.data(), &dh, sizeof(dh));
+    std::memcpy(buf.data() + sizeof(PktGalaxyTemplateDataHeader), bytes, size);
+
+    ENetPacket* ep = enet_packet_create(buf.data(), buf.size(), ENET_PACKET_FLAG_RELIABLE);
+    return enet_peer_send(serverPeer_, 1, ep) == 0;
+}
+
+bool NetManager::RequestGalaxyTemplate(uint32_t clientGalaxyHash) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!host_ || role_ != NetRole::Client || !serverPeer_ || !clientWelcomed_) return false;
+
+    PktGalaxyTemplateRequest req{};
+    req.hdr = MakeHeader(PacketType::GalaxyTemplateRequest);
+    req.clientGalaxyHash = clientGalaxyHash;
+    ENetPacket* ep = enet_packet_create(&req, sizeof(req), ENET_PACKET_FLAG_RELIABLE);
+    return enet_peer_send(serverPeer_, 0, ep) == 0;
+}
+
+void NetManager::DrainIncomingGalaxyTemplates(std::vector<IncomingGalaxyTemplate>& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    out.clear();
+    out.swap(incomingGalaxyTemplates_);
+}
+
 uint64_t NetManager::GetSessionGeneration() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return sessionGen_;
+}
+
+uint64_t NetManager::GetRoomGeneration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return roomGen_;
 }
 
 bool NetManager::BroadcastReliable(const void* data, size_t len, uint8_t channel) {
@@ -887,10 +1088,18 @@ NetStatusSnapshot NetManager::GetStatusSnapshot() const {
     snap.role = role_;
     snap.initialized = enetInited_;
     snap.connected = (role_ == NetRole::Host) || (role_ == NetRole::Client && clientWelcomed_);
+    snap.isDedicatedServer = isDedicatedServer_;
+    snap.serverHasGalaxyTemplate = serverHasGalaxyTemplate_;
+    snap.serverGalaxyHash = serverGalaxyHash_;
+    snap.serverGalaxyPlanetCount = serverGalaxyPlanetCount_;
     snap.localPlayerId = localPlayerId_;
+    snap.worldAuthorityPlayerId = worldAuthorityPlayerId_;
+    snap.roomGeneration = roomGen_;
     snap.port = port_;
     snap.localName = localName_;
     snap.remoteAddress = remoteAddr_;
+    snap.currentRoomId = currentRoomId_;
+    snap.currentPlanetName = currentPlanetName_;
     snap.lastError = lastError_;
 
     if (role_ == NetRole::Host) {
@@ -898,9 +1107,18 @@ NetStatusSnapshot NetManager::GetStatusSnapshot() const {
         for (const auto& s : hostPeers_) {
             snap.peers.push_back(PeerInfo{s.playerId, s.peer ? s.peer->roundTripTime : 0, s.name});
         }
+        RoomInfo localRoom;
+        localRoom.roomId = currentRoomId_.empty() ? "local" : currentRoomId_;
+        localRoom.planetName = currentPlanetName_.empty() ? "Local Host" : currentPlanetName_;
+        localRoom.worldAuthorityPlayerId = 1;
+        localRoom.hostName = localName_;
+        localRoom.playerCount = static_cast<uint16_t>(snap.peers.size());
+        localRoom.maxPlayers = 32;
+        snap.rooms.push_back(std::move(localRoom));
     } else if (role_ == NetRole::Client) {
         snap.pingMs = serverPeer_ ? serverPeer_->roundTripTime : 0;
         snap.peers = clientKnownPeers_;
+        snap.rooms = clientKnownRooms_;
     }
 
     snap.chat.assign(chat_.begin(), chat_.end());

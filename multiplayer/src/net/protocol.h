@@ -1,32 +1,45 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace spore_mp::net {
 
 constexpr uint32_t kProtocolMagic = 0x53504D50;  // "SPMP"
-constexpr uint16_t kProtocolVersion = 7;
+constexpr uint16_t kProtocolVersion = 9;
 constexpr uint16_t kDefaultPort = 27015;
 constexpr size_t kMaxPlayerNameLen = 32;
 constexpr size_t kMaxChatLen = 192;
+constexpr size_t kMaxRoomIdLen = 48;
+constexpr size_t kMaxPlanetNameLen = 48;
+constexpr size_t kMaxPlayerPreviewLen = 96;
+constexpr uint16_t kMaxRoomListEntries = 128;
 constexpr uint32_t kMaxCellAssetBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kMaxGalaxyTemplateBytes = 12u * 1024u * 1024u;
 constexpr uint16_t kMaxWorldEntitiesPerSnapshot = 96;
 
 enum class PacketType : uint16_t {
-    Hello             = 1,  // Client -> Host
-    Welcome           = 2,  // Host -> Client
-    PeerList          = 3,  // Host -> All Clients
-    Chat              = 4,  // Bidirectional
-    CellStateSnapshot = 5,  // Reserved for Stage 4 (v0.1)
-    CellSpawn         = 6,  // Reserved for Stage 4 (v0.1)
-    CellDespawn       = 7,  // Reserved for Stage 4 (v0.1)
-    CellDamage        = 8,  // Reserved for Stage 6 (PvP)
-    CellDeath         = 9,  // Reserved for Stage 6 (PvP)
-    CellAssetRequest  = 10,
-    CellAssetData     = 11,
-    WorldSnapshot     = 12,
-    WorldDespawn      = 13,
-    WorldInteract     = 14,
+    Hello               = 1,  // Client -> Host
+    Welcome             = 2,  // Host -> Client
+    PeerList            = 3,  // Host -> All Clients
+    Chat                = 4,  // Bidirectional
+    CellStateSnapshot   = 5,  // Reserved for Stage 4 (v0.1)
+    CellSpawn           = 6,  // Reserved for Stage 4 (v0.1)
+    CellDespawn         = 7,  // Reserved for Stage 4 (v0.1)
+    CellDamage          = 8,  // Reserved for Stage 6 (PvP)
+    CellDeath           = 9,  // Reserved for Stage 6 (PvP)
+    CellAssetRequest    = 10,
+    CellAssetData       = 11,
+    WorldSnapshot       = 12,
+    WorldDespawn        = 13,
+    WorldInteract       = 14,
+    JoinRoom            = 15,  // Client -> Server
+    RoomState           = 16,  // Server -> Client
+    RoomList            = 17,  // Server -> Client
+    GalaxyTemplateMeta    = 18,  // Server -> Client
+    GalaxyTemplateRequest = 19,  // Client -> Server
+    GalaxyTemplateData    = 20,  // Bidirectional (Client -> Server upload / Server -> Client download)
 };
 
 #pragma pack(push, 1)
@@ -46,6 +59,8 @@ struct PktWelcome {
     PacketHeader hdr;
     uint32_t assignedPlayerId;
     uint32_t worldSeed;
+    uint8_t isDedicatedServer;
+    uint8_t pad[3];
 };
 
 struct PeerEntry {
@@ -179,10 +194,106 @@ struct PktWorldInteract {
     float    dt;
 };
 
+struct PktJoinRoom {
+    PacketHeader hdr;
+    char roomId[kMaxRoomIdLen];
+    char planetName[kMaxPlanetNameLen];
+    uint32_t planetKey;
+};
+
+struct PktRoomState {
+    PacketHeader hdr;
+    char roomId[kMaxRoomIdLen];
+    char planetName[kMaxPlanetNameLen];
+    uint32_t worldAuthorityPlayerId;
+    uint32_t roomSeed;
+    uint8_t isDedicatedServer;
+    uint8_t pad[3];
+};
+
+struct RoomListEntry {
+    char roomId[kMaxRoomIdLen];
+    char planetName[kMaxPlanetNameLen];
+    uint32_t starKey;
+    uint32_t worldAuthorityPlayerId;
+    char hostName[kMaxPlayerNameLen];
+    char playerNamesPreview[kMaxPlayerPreviewLen];
+    uint16_t playerCount;
+    uint16_t maxPlayers;
+    uint8_t highestStage;
+    uint8_t flags;
+    uint16_t reserved;
+};
+
+struct PktRoomList {
+    PacketHeader hdr;
+    uint16_t count;
+    // Followed by `count` RoomListEntry structs
+};
+
+struct PktGalaxyTemplateMeta {
+    PacketHeader hdr;
+    uint32_t galaxyHash;
+    uint16_t planetCount;
+    uint8_t hasTemplate;
+    uint8_t pad;
+    uint32_t totalBytes;
+};
+
+struct PktGalaxyTemplateRequest {
+    PacketHeader hdr;
+    uint32_t clientGalaxyHash;
+};
+
+struct PktGalaxyTemplateDataHeader {
+    PacketHeader hdr;
+    uint32_t galaxyHash;
+    uint16_t planetCount;
+    uint16_t pad;
+    uint32_t dataSize;
+};
+
 #pragma pack(pop)
 
 inline PacketHeader MakeHeader(PacketType t) {
     return PacketHeader{kProtocolMagic, kProtocolVersion, static_cast<uint16_t>(t)};
+}
+
+inline std::string MakeCanonicalStarRoomId(uint32_t starKey) {
+    const uint32_t cleanKey = starKey & 0x00FFFFFFu;
+    char buf[24] = {};
+    std::snprintf(buf, sizeof(buf), "star_%06x", cleanKey);
+    return std::string(buf);
+}
+
+inline std::string NormalizeRoomId(const std::string& raw) {
+    size_t start = 0;
+    while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) {
+        --end;
+    }
+
+    const size_t trimmedLen = end - start;
+    const size_t maxLen = kMaxRoomIdLen - 1;
+    std::string out;
+    out.reserve(trimmedLen < maxLen ? trimmedLen : maxLen);
+    for (size_t i = start; i < end && out.size() < maxLen; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c < 0x20u) {
+            out.push_back('_');
+        } else if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    if (out.empty()) {
+        return "default";
+    }
+    return out;
 }
 
 }  // namespace spore_mp::net

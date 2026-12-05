@@ -25,6 +25,17 @@ struct PeerInfo {
     std::string name;
 };
 
+struct RoomInfo {
+    std::string roomId;
+    std::string planetName;
+    uint32_t starKey = 0;
+    uint32_t worldAuthorityPlayerId = 0;
+    std::string hostName;
+    std::string playerNamesPreview;
+    uint16_t playerCount = 0;
+    uint16_t maxPlayers = 32;
+};
+
 struct ChatMessage {
     uint32_t senderId = 0;
     std::string senderName;
@@ -35,13 +46,22 @@ struct NetStatusSnapshot {
     NetRole role = NetRole::Offline;
     bool initialized = false;
     bool connected = false;
+    bool isDedicatedServer = false;
+    bool serverHasGalaxyTemplate = false;
+    uint32_t serverGalaxyHash = 0;
+    uint16_t serverGalaxyPlanetCount = 0;
     uint32_t localPlayerId = 0;
+    uint32_t worldAuthorityPlayerId = 0;
+    uint64_t roomGeneration = 0;
     uint16_t port = kDefaultPort;
     uint32_t pingMs = 0;
     std::string localName;
     std::string remoteAddress;
+    std::string currentRoomId;
+    std::string currentPlanetName;
     std::string lastError;
     std::vector<PeerInfo> peers;
+    std::vector<RoomInfo> rooms;
     std::vector<ChatMessage> chat;
 };
 
@@ -59,6 +79,8 @@ public:
     bool StartHost(uint16_t port, const std::string& playerName);
     bool Connect(const std::string& host, uint16_t port, const std::string& playerName);
     void Disconnect();
+    void DisconnectForProcessExit();
+    bool JoinRoom(const std::string& roomId, const std::string& planetName, uint32_t planetKey);
 
     // Should be called regularly from the game update hook (non-blocking).
     void Poll();
@@ -77,6 +99,7 @@ public:
                                  std::vector<PktCellDamage>& damages,
                                  std::vector<PktCellDeath>& deaths);
     uint64_t GetSessionGeneration() const;
+    uint64_t GetRoomGeneration() const;
 
     NetStatusSnapshot GetStatusSnapshot() const;
 
@@ -112,6 +135,16 @@ public:
                                   std::vector<PktWorldDespawn>& despawns,
                                   std::vector<PktWorldInteract>& interacts);
 
+    struct IncomingGalaxyTemplate {
+        uint32_t galaxyHash = 0;
+        uint16_t planetCount = 0;
+        std::vector<uint8_t> bytes;
+    };
+
+    bool UploadGalaxyTemplate(uint32_t galaxyHash, uint16_t planetCount, const void* bytes, uint32_t size);
+    bool RequestGalaxyTemplate(uint32_t clientGalaxyHash);
+    void DrainIncomingGalaxyTemplates(std::vector<IncomingGalaxyTemplate>& out);
+
 private:
     struct PeerSlot {
         ENetPeer* peer = nullptr;
@@ -131,16 +164,25 @@ private:
     ENetHost* host_ = nullptr;
     ENetPeer* serverPeer_ = nullptr;
     bool clientWelcomed_ = false;
+    bool isDedicatedServer_ = false;
+    bool serverHasGalaxyTemplate_ = false;
+    uint32_t serverGalaxyHash_ = 0;
+    uint16_t serverGalaxyPlanetCount_ = 0;
     uint32_t localPlayerId_ = 0;
     uint32_t nextPlayerId_ = 2;
+    uint32_t worldAuthorityPlayerId_ = 0;
     uint64_t sessionGen_ = 1;
+    uint64_t roomGen_ = 1;
     uint16_t port_ = kDefaultPort;
     std::string localName_ = "Player";
     std::string remoteAddr_;
+    std::string currentRoomId_;
+    std::string currentPlanetName_;
     std::string lastError_;
 
     std::vector<PeerSlot> hostPeers_;
     std::vector<PeerInfo> clientKnownPeers_;
+    std::vector<RoomInfo> clientKnownRooms_;
     std::deque<ChatMessage> chat_;
 
     std::vector<PktCellState> incomingStates_;
@@ -152,6 +194,7 @@ private:
     std::vector<IncomingWorldSnapshot> incomingWorldSnapshots_;
     std::vector<PktWorldDespawn> incomingWorldDespawns_;
     std::vector<PktWorldInteract> incomingWorldInteracts_;
+    std::vector<IncomingGalaxyTemplate> incomingGalaxyTemplates_;
 };
 
 NetManager& GetNetManager();

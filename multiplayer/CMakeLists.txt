@@ -55,6 +55,7 @@ add_library(spore_mp SHARED
     src/core/log.cpp
     src/core/hooks.cpp
     src/net/net_manager.cpp
+    src/net/galaxy_template.cpp
     src/game/cell_inspector.cpp
     src/game/cell_asset_cache.cpp
     src/game/cell_sync.cpp
@@ -62,21 +63,36 @@ add_library(spore_mp SHARED
 )
 target_include_directories(spore_mp PRIVATE src)
 target_link_libraries(spore_mp PRIVATE minhook enet imgui d3d9 ws2_32 winmm user32)
-target_compile_options(spore_mp PRIVATE /W4 /wd4100 /wd4201)
+target_compile_options(spore_mp PRIVATE /utf-8 /W4 /wd4100 /wd4201)
 
 # ---- Safe Launcher / Injector: spore_mp_launcher.exe ----
 add_executable(spore_mp_launcher
     src/launcher/main.cpp
+    src/net/galaxy_template.cpp
 )
-target_link_libraries(spore_mp_launcher PRIVATE user32 advapi32 psapi)
-target_compile_options(spore_mp_launcher PRIVATE /W4)
+target_include_directories(spore_mp_launcher PRIVATE src third_party/enet/include)
+target_link_libraries(spore_mp_launcher PRIVATE enet ws2_32 winmm user32 advapi32 psapi)
+target_compile_options(spore_mp_launcher PRIVATE /utf-8 /W4 /wd4100 /wd4201)
+
+# ---- Dedicated Planet-Room Server: spore_mp_server.exe ----
+add_executable(spore_mp_server
+    src/server/main.cpp
+    src/net/dedicated_server.cpp
+    src/net/galaxy_template.cpp
+    src/core/log.cpp
+)
+target_include_directories(spore_mp_server PRIVATE src)
+target_link_libraries(spore_mp_server PRIVATE enet ws2_32 winmm)
+target_compile_options(spore_mp_server PRIVATE /utf-8 /W4 /wd4100 /wd4201)
 
 # ---- Loopback Network & ABI Self-Test: net_selftest.exe ----
 add_executable(net_selftest
     tests/net_selftest.cpp
     src/net/net_manager.cpp
+    src/net/dedicated_server.cpp
+    src/net/galaxy_template.cpp
     src/core/log.cpp
 )
 target_include_directories(net_selftest PRIVATE src)
 target_link_libraries(net_selftest PRIVATE enet ws2_32 winmm)
-target_compile_options(net_selftest PRIVATE /W4 /wd4100 /wd4201)
+target_compile_options(net_selftest PRIVATE /utf-8 /W4 /wd4100 /wd4201)

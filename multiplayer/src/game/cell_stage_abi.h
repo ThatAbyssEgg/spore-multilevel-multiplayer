@@ -268,7 +268,61 @@ namespace addr {
     constexpr uintptr_t Pool_Get           = 0x00b72320;
     constexpr uintptr_t Pool_Next          = 0x00b72340;
     constexpr uintptr_t Pool_Free          = 0x00b72370;
+
+    // Planet / SpacePlayerData (Stage 8)
+    constexpr uintptr_t gStarManager          = 0x0167eb24;
+    constexpr uintptr_t gSpacePlayerData      = 0x016dda8c;
+    constexpr uintptr_t GetActivePlanetRecord = 0x01021150;
+
+    // Galaxy / GGE / Persistence (v0.6)
+    constexpr uintptr_t StarManager_ReadDB                     = 0x00bb8c90;
+    constexpr uintptr_t StarManager_GenerateStarterStarRecords = 0x00bb61c0;
+    constexpr uintptr_t kMaxStarterWorlds                      = 0x0156c508;
+    constexpr uintptr_t kMaxTotalGames                         = 0x0156c518;
+    constexpr uintptr_t gGalaxyGameEntry                       = 0x016a1344;
+    constexpr uintptr_t gIsGalaxyGameEntryActive               = 0x016a1348;
+    constexpr uintptr_t GGE_Update                             = 0x00de8710;
+    constexpr uintptr_t gGamePersistenceManager                = 0x0167eaf4;
+    constexpr uintptr_t GamePersistenceManager_SaveGame        = 0x00b29600;
+    constexpr uintptr_t GetCurrentGameMode                     = 0x00b5b910;
 }  // namespace addr
+
+namespace planet {
+    constexpr size_t kSpacePlayerActivePlanetOffset = 0x04;
+    constexpr size_t kPlanetToRecordOffset          = 0x13c;
+    constexpr size_t kPlanetRecordNameBeginOffset   = 0x18;
+    constexpr size_t kPlanetRecordNameEndOffset     = 0x1c;
+    constexpr size_t kPlanetRecordKeyOffset         = 0x184;
+}  // namespace planet
+
+namespace gge {
+    constexpr size_t kHoveredGame              = 0xf8;
+    constexpr size_t kPendingGame              = 0xfc;
+    constexpr size_t kGameInfo_PlanetNameBegin = 0x00;
+    constexpr size_t kGameInfo_PlanetNameEnd   = 0x04;
+    constexpr size_t kGameInfo_StarNameBegin   = 0x10;
+    constexpr size_t kGameInfo_StarNameEnd     = 0x14;
+    constexpr size_t kGameInfo_StarKey         = 0x7c;
+    constexpr size_t kGameInfo_Level           = 0xa8;
+    constexpr size_t kGameInfo_Saved           = 0xac;
+    constexpr size_t kGameInfo_Visible         = 0xad;
+}  // namespace gge
+
+namespace star_mgr {
+    constexpr size_t kStarterStarRecordsBegin   = 0xdc;
+    constexpr size_t kStarterStarRecordsEnd     = 0xe0;
+    constexpr size_t kSavedGameStarRecordsBegin = 0xf0;
+    constexpr size_t kSavedGameStarRecordsEnd   = 0xf4;
+}  // namespace star_mgr
+
+namespace game_mode {
+    constexpr uint32_t kCell     = 0x01654c00u;
+    constexpr uint32_t kCreature = 0x01654c01u;
+    constexpr uint32_t kTribe    = 0x01654c02u;
+    constexpr uint32_t kCiv      = 0x01654c03u;
+    constexpr uint32_t kSpace    = 0x01654c04u;
+    constexpr uint32_t kScenario = 0x01654c05u;
+}  // namespace game_mode
 
 namespace fluid_grid {
     constexpr int32_t kMaxParticles = 1500;
@@ -304,5 +358,9 @@ using Fn_SporeAlloc         = void*(__cdecl*)(uint32_t size, const char* tag, in
 using Fn_DBPF_Ctor          = void*(__thiscall*)(void* self, const wchar_t* path, void* alloc);
 using Fn_Pool_GetSafe          = void*(__thiscall*)(cSPObjectPool* self, uint32_t handle);
 using Fn_Pool_Free             = void(__thiscall*)(cSPObjectPool* self, uint32_t handle);
+using Fn_StarManager_Void      = void(__thiscall*)(void* starMgr);
+using Fn_GGE_Update            = void(__thiscall*)(void* self, float dt1, float dt2);
+using Fn_SaveGame              = bool(__thiscall*)(void* gpm, const wchar_t* filename, bool doBackup);
+using Fn_GetCurrentGameMode    = uint32_t(__cdecl*)();
 
 }  // namespace spore_mp::ga

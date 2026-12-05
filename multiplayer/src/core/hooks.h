@@ -1,12 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace spore_mp {
 
 // Runtime ASLR image base and rebasing helper for static GA addresses (0x00400000-based).
 uintptr_t GetGameImageBase();
 uintptr_t RebaseGameAddr(uintptr_t staticVa);
+std::wstring GetActiveGame0DirW();
 
 // Called during DLL_PROCESS_ATTACH (before SteamStub/WinMain resumes).
 bool InstallEarlyHooks();

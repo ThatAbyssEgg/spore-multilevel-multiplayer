@@ -3,14 +3,17 @@
 #include "game/cell_inspector.h"
 #include "game/cell_stage_abi.h"
 #include "game/cell_sync.h"
+#include "net/galaxy_template.h"
 #include "net/net_manager.h"
 
 #include <MinHook.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
@@ -61,6 +64,9 @@ ga::Fn_sEaten               g_origSEaten = nullptr;
 ga::Fn_ZoomUpdate           g_origZoomUpdate = nullptr;
 ga::Fn_IsCellPredatorOrPrey g_origIsCellPredator = nullptr;
 ga::Fn_IsCellPredatorOrPrey g_origIsCellPrey = nullptr;
+ga::Fn_StarManager_Void     g_origStarManagerReadDB = nullptr;
+ga::Fn_StarManager_Void     g_origStarManagerGenStarter = nullptr;
+ga::Fn_GGE_Update           g_origGgeUpdate = nullptr;
 
 bool ContainsCaseInsensitiveA(const char* hay, const char* needle) {
     if (!hay || !needle) return false;
@@ -211,6 +217,91 @@ bool __cdecl Hook_IsCellPrey(ga::cSPCell* self, ga::cSPCell* candidate, const vo
     return game::sync::HandleIsCellPreyHook(g_origIsCellPrey, self, candidate, params);
 }
 
+bool FileExistsW(const std::wstring& path) {
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+uint16_t GetConfiguredMaxPlanets() {
+    char buf[32] = {};
+    const DWORD len = GetEnvironmentVariableA("SPORE_MP_MAX_PLANETS", buf, sizeof(buf));
+    if (len > 0 && len < sizeof(buf)) {
+        const int v = std::atoi(buf);
+        if (v >= 6 && v <= 150) {
+            return static_cast<uint16_t>(v);
+        }
+    }
+    return 100;
+}
+
+bool WriteMaxPlanetsGlobalsPOD(uint16_t count) {
+    __try {
+        *reinterpret_cast<int32_t*>(RebaseGameAddr(ga::addr::kMaxStarterWorlds)) = static_cast<int32_t>(count);
+        *reinterpret_cast<int32_t*>(RebaseGameAddr(ga::addr::kMaxTotalGames)) = static_cast<int32_t>(count);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ReadStarManagerCountsPOD(void* starMgr, int32_t* outStarter, int32_t* outSaved) {
+    *outStarter = 0;
+    *outSaved = 0;
+    __try {
+        if (!starMgr) return;
+        const auto* base = reinterpret_cast<const uint8_t*>(starMgr);
+        const auto sBegin = *reinterpret_cast<const uintptr_t*>(base + ga::star_mgr::kStarterStarRecordsBegin);
+        const auto sEnd   = *reinterpret_cast<const uintptr_t*>(base + ga::star_mgr::kStarterStarRecordsEnd);
+        const auto gBegin = *reinterpret_cast<const uintptr_t*>(base + ga::star_mgr::kSavedGameStarRecordsBegin);
+        const auto gEnd   = *reinterpret_cast<const uintptr_t*>(base + ga::star_mgr::kSavedGameStarRecordsEnd);
+        if (sEnd >= sBegin) *outStarter = static_cast<int32_t>((sEnd - sBegin) / sizeof(void*));
+        if (gEnd >= gBegin) *outSaved   = static_cast<int32_t>((gEnd - gBegin) / sizeof(void*));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hook_StarManager_GenerateStarterStarRecords(void* self, void* /*edx*/) {
+    const uint16_t target = GetConfiguredMaxPlanets();
+    WriteMaxPlanetsGlobalsPOD(target);
+    g_origStarManagerGenStarter(self);
+
+    int32_t starter = 0;
+    int32_t saved = 0;
+    ReadStarManagerCountsPOD(self, &starter, &saved);
+    LogMsg("[Galaxy] GenerateStarterStarRecords(target=%u) -> starter=%d, saved=%d",
+           target, starter, saved);
+}
+
+void __fastcall Hook_StarManager_ReadDB(void* self, void* /*edx*/) {
+    const std::wstring game0Dir = GetActiveGame0DirW();
+    const std::wstring starsPath = game0Dir + L"\\stars.db";
+    const bool existedBefore = FileExistsW(starsPath);
+    const uint16_t target = GetConfiguredMaxPlanets();
+    WriteMaxPlanetsGlobalsPOD(target);
+
+    g_origStarManagerReadDB(self);
+
+    char pubBuf[16] = {};
+    const DWORD pubLen = GetEnvironmentVariableA("SPORE_MP_PUBLISH_GALAXY", pubBuf, sizeof(pubBuf));
+    const bool publishEnv = (pubLen > 0 && pubBuf[0] == '1');
+    const bool missingMarker = (net::ReadGalaxyMarkerHashW(game0Dir) == 0);
+
+    if ((!existedBefore || (publishEnv && missingMarker)) && FileExistsW(starsPath)) {
+        int32_t starter = 0;
+        int32_t saved = 0;
+        ReadStarManagerCountsPOD(self, &starter, &saved);
+        const uint16_t actualCount = (starter > 0) ? static_cast<uint16_t>(starter) : target;
+        LogMsg("[Galaxy] ReadDB finished fresh galaxy (starter=%d, saved=%d) -> packing shared template",
+               starter, saved);
+        game::sync::OnFreshGalaxyGenerated(actualCount);
+    }
+}
+
+void __fastcall Hook_GGE_Update(void* self, void* /*edx*/, float dt1, float dt2) {
+    game::sync::OnGalaxyMenuTick();
+    g_origGgeUpdate(self, dt1, dt2);
+}
+
 bool IsAddressExecutable(uintptr_t addr) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) {
@@ -263,6 +354,18 @@ uintptr_t GetGameImageBase() {
 
 uintptr_t RebaseGameAddr(uintptr_t staticVa) {
     return GetGameImageBase() + (staticVa - ga::addr::kPreferredImageBase);
+}
+
+std::wstring GetActiveGame0DirW() {
+    if (!g_profileRoamingDir.empty()) {
+        return g_profileRoamingDir + L"\\SPORE\\Games\\Game0";
+    }
+    wchar_t appData[MAX_PATH] = {};
+    const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::wstring(appData, len) + L"\\SPORE\\Games\\Game0";
+    }
+    return L"Game0";
 }
 
 bool InstallEarlyHooks() {
@@ -392,6 +495,9 @@ bool WaitForGameUnpackedAndInstallCellHooks() {
     ok &= CreateAndEnableHook(RebaseGameAddr(ga::addr::ZoomUpdate), &Hook_ZoomUpdate, &g_origZoomUpdate, "ZoomUpdate");
     ok &= CreateAndEnableHook(RebaseGameAddr(ga::addr::IsCellPredator), &Hook_IsCellPredator, &g_origIsCellPredator, "IsCellPredator");
     ok &= CreateAndEnableHook(RebaseGameAddr(ga::addr::IsCellPrey), &Hook_IsCellPrey, &g_origIsCellPrey, "IsCellPrey");
+    ok &= CreateAndEnableHook(RebaseGameAddr(ga::addr::StarManager_ReadDB), &Hook_StarManager_ReadDB, &g_origStarManagerReadDB, "StarManager::ReadDB");
+    ok &= CreateAndEnableHook(RebaseGameAddr(ga::addr::StarManager_GenerateStarterStarRecords), &Hook_StarManager_GenerateStarterStarRecords, &g_origStarManagerGenStarter, "StarManager::GenerateStarterStarRecords");
+    ok &= CreateAndEnableHook(RebaseGameAddr(ga::addr::GGE_Update), &Hook_GGE_Update, &g_origGgeUpdate, "cGalaxyGameEntryImpl::Update");
 
     g_cellHooksInstalled.store(ok);
     return ok;

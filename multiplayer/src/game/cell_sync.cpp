@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "game/cell_asset_cache.h"
 #include "game/cell_inspector.h"
+#include "net/galaxy_template.h"
 #include "net/net_manager.h"
 
 #include <windows.h>
@@ -10,8 +11,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace spore_mp::game::sync {
@@ -89,6 +93,7 @@ std::unordered_map<uint32_t, uint32_t> g_worldLocalToNet;
 std::unordered_map<uint32_t, uint32_t> g_consumedWorldNetIds;
 std::vector<net::PktCellDamage> g_pendingDamages;
 uint64_t g_lastSessionGen = 0;
+uint64_t g_lastRoomGen = 0;
 uint32_t g_localSeq = 0;
 float g_sendAccum = 0.0f;
 uint32_t g_worldSeq = 0;
@@ -98,11 +103,20 @@ bool g_hasWorldSnapshot = false;
 int32_t g_lastLocalLevelPoints = 0;
 int32_t g_lastRecvWorldLevelPoints = -1;
 bool g_worldTierMatched = false;
+bool g_wasWorldAuthority = false;
 float g_pvpDamageFracAccum = 0.0f;
 bool g_wasInCellStage = false;
 bool g_didAutoTeleport = false;
 uint8_t g_lastDead = 0;
 uint32_t g_loggedLocalCreatureInst = 0;
+uint32_t g_lastAutoConnectAttemptMs = 0;
+uint32_t g_lastRoomCheckMs = 0;
+uint32_t g_lastLobbyReturnAttemptMs = 0;
+uint32_t g_lastMenuSnapPublishMs = 0;
+uint32_t g_detectedPlanetKey = 0;
+std::string g_detectedPlanetName;
+std::string g_detectedRoomId;
+std::string g_lastSentRoomId;
 ga::Vec3 g_canonicalOrigin{0.0f, 0.0f, 0.0f};
 bool g_hasSavedEditorCanonicalPos = false;
 bool g_restoreCanonicalAfterLevelLoad = false;
@@ -114,7 +128,13 @@ thread_local bool t_applyingRemotePvP = false;
 std::atomic<bool> g_autoTeleportToHost{true};
 std::atomic<bool> g_pvpEnabled{true};
 std::atomic<bool> g_worldSyncEnabled{true};
+std::atomic<bool> g_autoConnectEnabled{true};
+std::atomic<bool> g_autoRoomByPlanet{true};
 std::atomic<uint32_t> g_pendingTeleportPlayerId{0};
+std::mutex g_manualRoomMutex;
+bool g_hasPendingManualRoom = false;
+std::string g_pendingManualRoomId;
+std::string g_pendingManualPlanetName;
 
 std::atomic<uint64_t> g_statesSent{0};
 std::atomic<uint64_t> g_statesRecv{0};
@@ -129,6 +149,142 @@ std::atomic<uint64_t> g_worldInteracts{0};
 
 std::mutex g_snapMutex;
 SyncSnapshot g_cachedSnap;
+
+// Background network + shared galaxy state (shared between ModInitThread and game thread).
+std::mutex g_bgNetMutex;
+std::vector<uint8_t> g_pendingGalaxyUploadBlob;
+uint32_t g_pendingGalaxyUploadHash = 0;
+uint16_t g_pendingGalaxyUploadPlanets = 0;
+std::atomic<uint32_t> g_localGalaxyHash{0};
+std::atomic<uint16_t> g_localGalaxyPlanetCount{0};
+bool g_checkedLocalGalaxyHash = false;
+
+// Autosave state (game simulation thread + UI controls).
+std::atomic<bool> g_autoSaveConfigLoaded{false};
+std::atomic<bool> g_autoSaveEnabled{true};
+std::atomic<int32_t> g_autoSaveIntervalSec{45};
+std::atomic<bool> g_pendingManualSave{false};
+std::atomic<uint32_t> g_autoSaveCount{0};
+std::atomic<bool> g_lastAutoSaveOk{true};
+std::atomic<uint32_t> g_lastAutoSaveCompletedMs{0};
+uint32_t g_lastAutoSaveAttemptMs = 0;
+uint32_t g_stageEnteredMs = 0;
+std::mutex g_autoSaveStatusMutex;
+std::string g_lastAutoSaveStatus = "Idle";
+
+void EnsureAutoSaveConfigLoaded() {
+    bool expected = false;
+    if (!g_autoSaveConfigLoaded.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    char buf[32] = {};
+    const DWORD len = GetEnvironmentVariableA("SPORE_MP_AUTOSAVE_SEC", buf, sizeof(buf));
+    if (len > 0 && len < sizeof(buf)) {
+        const int v = std::atoi(buf);
+        if (v <= 0) {
+            g_autoSaveEnabled.store(false, std::memory_order_relaxed);
+            g_autoSaveIntervalSec.store(45, std::memory_order_relaxed);
+        } else {
+            const int clamped = (std::max)(10, (std::min)(3600, v));
+            g_autoSaveEnabled.store(true, std::memory_order_relaxed);
+            g_autoSaveIntervalSec.store(clamped, std::memory_order_relaxed);
+        }
+    }
+}
+
+std::wstring HashToHexWide(uint32_t h) {
+    wchar_t buf[16] = {};
+    std::swprintf(buf, 16, L"%08x", h);
+    return std::wstring(buf);
+}
+
+struct GalaxyHoverPOD {
+    bool inGalaxyMenu;
+    bool hasHoveredPlanet;
+    bool isSelectedPending;
+    bool isSaved;
+    uint32_t starKey;
+    int32_t stageLevel;
+    wchar_t planetName[96];
+    wchar_t starName[96];
+};
+
+std::atomic<uint32_t> g_lastGgeUpdateMs{0};
+
+bool IsInGalaxyMenu() {
+    const uint32_t last = g_lastGgeUpdateMs.load(std::memory_order_relaxed);
+    return last != 0 && (GetTickCount() - last) < 500u;
+}
+
+void CopyEastlWStringPOD(const uint8_t* ptrBeginField, wchar_t* dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = L'\0';
+    const wchar_t* wBegin = *reinterpret_cast<const wchar_t* const*>(ptrBeginField);
+    const wchar_t* wEnd   = *reinterpret_cast<const wchar_t* const*>(ptrBeginField + 4);
+    if (reinterpret_cast<uintptr_t>(wBegin) > 0x10000u && wEnd > wBegin) {
+        size_t len = static_cast<size_t>(wEnd - wBegin);
+        if (len >= cap) len = cap - 1;
+        std::memcpy(dst, wBegin, len * sizeof(wchar_t));
+        dst[len] = L'\0';
+    }
+}
+
+bool ReadGalaxyHoverPOD(bool inMenu, GalaxyHoverPOD* out) {
+    std::memset(out, 0, sizeof(*out));
+    out->inGalaxyMenu = inMenu;
+    if (!inMenu) {
+        return true;
+    }
+    __try {
+        const auto* const* ppGge = reinterpret_cast<const uint8_t* const*>(RebaseGameAddr(ga::addr::gGalaxyGameEntry));
+        if (!ppGge || reinterpret_cast<uintptr_t>(*ppGge) <= 0x10000u) {
+            return true;
+        }
+        const uint8_t* hovered = *reinterpret_cast<const uint8_t* const*>(*ppGge + ga::gge::kHoveredGame);
+        const uint8_t* pending = *reinterpret_cast<const uint8_t* const*>(*ppGge + ga::gge::kPendingGame);
+        const bool haveHover = (reinterpret_cast<uintptr_t>(hovered) > 0x10000u);
+        const bool havePending = (reinterpret_cast<uintptr_t>(pending) > 0x10000u);
+        const uint8_t* target = haveHover ? hovered : (havePending ? pending : nullptr);
+        if (!target) {
+            return true;
+        }
+
+        out->hasHoveredPlanet = true;
+        out->isSelectedPending = (!haveHover && havePending);
+        out->starKey = *reinterpret_cast<const uint32_t*>(target + ga::gge::kGameInfo_StarKey) & 0x00FFFFFFu;
+        out->stageLevel = *reinterpret_cast<const int32_t*>(target + ga::gge::kGameInfo_Level);
+        out->isSaved = (*reinterpret_cast<const uint8_t*>(target + ga::gge::kGameInfo_Saved) != 0);
+        CopyEastlWStringPOD(target + ga::gge::kGameInfo_PlanetNameBegin, out->planetName, 96);
+        CopyEastlWStringPOD(target + ga::gge::kGameInfo_StarNameBegin, out->starName, 96);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        std::memset(out, 0, sizeof(*out));
+        return false;
+    }
+}
+
+uint32_t GetCurrentGameModePOD() {
+    __try {
+        auto fn = reinterpret_cast<ga::Fn_GetCurrentGameMode>(RebaseGameAddr(ga::addr::GetCurrentGameMode));
+        return fn ? fn() : 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+bool CallSporeSaveGamePOD() {
+    __try {
+        auto** ppGpm = reinterpret_cast<void**>(RebaseGameAddr(ga::addr::gGamePersistenceManager));
+        if (!ppGpm || reinterpret_cast<uintptr_t>(*ppGpm) <= 0x10000u) {
+            return false;
+        }
+        auto fnSave = reinterpret_cast<ga::Fn_SaveGame>(RebaseGameAddr(ga::addr::GamePersistenceManager_SaveGame));
+        if (!fnSave) return false;
+        return fnSave(*ppGpm, nullptr, true);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 bool IsFiniteFloat(float v) {
     return std::isfinite(v);
@@ -417,30 +573,150 @@ void TeleportLocalAvatarTo(ga::cCellGame* cg, ga::cSPCell* avatar, const ga::Vec
     }
     if (std::abs(deltaTier) > kMaxVisibleTierDelta) return;
 
-    const ga::Vec3 curPos = avatar->mTransform.mTranslation;
     const float localExtent = SafeExtentHalf(cg);
+    const ga::Vec3 dstLocal = CanonicalToLocalPos(targetCanonicalPos, localExtent);
     const float safeOffset = (std::max)(3.5f, 3.0f + 2.5f * relScale);
 
-    g_canonicalOrigin.x = targetCanonicalPos.x - (curPos.x - safeOffset) * localExtent;
-    g_canonicalOrigin.y = targetCanonicalPos.y - curPos.y * localExtent;
-    g_canonicalOrigin.z = targetCanonicalPos.z - curPos.z * localExtent;
-
-    for (auto& [pid, rp] : g_simPlayers) {
-        rp.renderInit = false;
+    ga::Vec3 newPos{};
+    if (dstLocal.x >= -150.0f && dstLocal.x <= 350.0f &&
+        dstLocal.y >= -150.0f && dstLocal.y <= 350.0f) {
+        // Normal case: physically teleport local avatar next to the target without moving the target.
+        newPos = ga::Vec3{dstLocal.x + safeOffset, dstLocal.y, dstLocal.z};
+    } else {
+        // Extreme out-of-bounds fallback: center at Spore's playable center (100, 100) and re-anchor canonical origin.
+        const ga::Vec3 centerLocal{100.0f, 100.0f, 0.0f};
+        g_canonicalOrigin.x = targetCanonicalPos.x - centerLocal.x * localExtent;
+        g_canonicalOrigin.y = targetCanonicalPos.y - centerLocal.y * localExtent;
+        g_canonicalOrigin.z = targetCanonicalPos.z - centerLocal.z * localExtent;
+        newPos = ga::Vec3{centerLocal.x + safeOffset, centerLocal.y, centerLocal.z};
+        for (auto& [pid, rp] : g_simPlayers) {
+            rp.renderInit = false;
+        }
+        for (auto& [nid, ent] : g_worldEntities) {
+            ent.renderInit = false;
+        }
     }
-    for (auto& [nid, ent] : g_worldEntities) {
-        ent.renderInit = false;
-    }
-    g_sendAccum = 1.0f;  // Immediately transmit our updated canonical pos next send tick.
 
-    LogMsg("[Sync] Teleported via canonical re-anchor (dTier=%d, offset=%.1f) keeping local pos (%.2f, %.2f, %.2f)",
-           deltaTier, safeOffset, curPos.x, curPos.y, curPos.z);
+    avatar->mPrevPosition = newPos;
+    avatar->mDestination = newPos;
+    avatar->mVelocity = ga::Vec3{0.0f, 0.0f, 0.0f};
+
+    auto fnSetPos = reinterpret_cast<ga::Fn_SetCellPosition>(RebaseGameAddr(ga::addr::SetCellPosition));
+    fnSetPos(avatar, &newPos);
+    SyncCellVerletVelocities(cg, avatar, ga::Vec3{0.0f, 0.0f, 0.0f});
+
+    // Snap both gCellPosition and gspCellUI's internal camera vectors (+0x48/+0x54/+0x60/+0x6c) to prevent any camera offset.
+    auto* cellPos = reinterpret_cast<ga::Vec3*>(RebaseGameAddr(ga::addr::gCellPosition));
+    if (cellPos) {
+        *cellPos = newPos;
+    }
+    auto** ppCellUI = reinterpret_cast<uint8_t**>(RebaseGameAddr(ga::addr::gspCellUI));
+    if (ppCellUI && *ppCellUI) {
+        uint8_t* ui = *ppCellUI;
+        *reinterpret_cast<ga::Vec3*>(ui + 0x48) = newPos;  // mCameraPos
+        *reinterpret_cast<ga::Vec3*>(ui + 0x54) = newPos;  // mCameraTarget
+        *reinterpret_cast<ga::Vec3*>(ui + 0x60) = newPos;  // mCameraPrev
+        *reinterpret_cast<ga::Vec3*>(ui + 0x6c) = ga::Vec3{0.0f, 0.0f, 0.0f};  // mCameraOffset
+    }
+    g_sendAccum = 1.0f;  // Immediately transmit updated local position.
+
+    LogMsg("[Sync] Teleported local avatar (dTier=%d, offset=%.1f) to (%.2f, %.2f, %.2f)",
+           deltaTier, safeOffset, newPos.x, newPos.y, newPos.z);
+}
+
+bool IsWorldAuthority(const net::NetStatusSnapshot& s) {
+    if (!s.connected) return false;
+    if (s.role == net::NetRole::Host) return true;
+    return s.isDedicatedServer && s.localPlayerId != 0 && s.localPlayerId == s.worldAuthorityPlayerId;
+}
+
+bool ReadActivePlanetInfoPOD(uint32_t* outKey, wchar_t* outName, size_t cap) {
+    *outKey = 0;
+    if (cap > 0) outName[0] = L'\0';
+
+    __try {
+        auto** ppSpd = reinterpret_cast<uint8_t**>(RebaseGameAddr(ga::addr::gSpacePlayerData));
+        uint8_t* planet = nullptr;
+        if (ppSpd && reinterpret_cast<uintptr_t>(*ppSpd) > 0x10000u) {
+            planet = *reinterpret_cast<uint8_t**>(*ppSpd + ga::planet::kSpacePlayerActivePlanetOffset);
+        }
+
+        uint8_t* record = nullptr;
+        if (reinterpret_cast<uintptr_t>(planet) > 0x10000u) {
+            record = *reinterpret_cast<uint8_t**>(planet + ga::planet::kPlanetToRecordOffset);
+        }
+
+        if (reinterpret_cast<uintptr_t>(record) <= 0x10000u) {
+            auto** ppStarMgr = reinterpret_cast<uint8_t**>(RebaseGameAddr(ga::addr::gStarManager));
+            if (ppStarMgr && reinterpret_cast<uintptr_t>(*ppStarMgr) > 0x10000u) {
+                // cStarManager::mPlanets eastl::vector (+0x50..+0x58 -> [mpBegin, mpEnd))
+                auto** vecBegin = *reinterpret_cast<uint8_t***>(*ppStarMgr + 0x50);
+                auto** vecEnd = *reinterpret_cast<uint8_t***>(*ppStarMgr + 0x54);
+                if (reinterpret_cast<uintptr_t>(vecBegin) > 0x10000u && vecEnd > vecBegin) {
+                    uint8_t* firstPlanet = vecBegin[0];
+                    if (reinterpret_cast<uintptr_t>(firstPlanet) > 0x10000u) {
+                        record = *reinterpret_cast<uint8_t**>(firstPlanet + ga::planet::kPlanetToRecordOffset);
+                    }
+                }
+            }
+        }
+
+        if (reinterpret_cast<uintptr_t>(record) <= 0x10000u) {
+            return false;
+        }
+
+        *outKey = *reinterpret_cast<const uint32_t*>(record + ga::planet::kPlanetRecordKeyOffset);
+        const wchar_t* nameBegin = *reinterpret_cast<const wchar_t* const*>(
+            record + ga::planet::kPlanetRecordNameBeginOffset);
+        const wchar_t* nameEnd = *reinterpret_cast<const wchar_t* const*>(
+            record + ga::planet::kPlanetRecordNameEndOffset);
+        if (reinterpret_cast<uintptr_t>(nameBegin) > 0x10000u && nameEnd > nameBegin && cap > 1) {
+            size_t len = static_cast<size_t>(nameEnd - nameBegin);
+            if (len >= cap) len = cap - 1;
+            std::memcpy(outName, nameBegin, len * sizeof(wchar_t));
+            outName[len] = L'\0';
+        }
+        return (*outKey != 0) || (outName[0] != L'\0');
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outKey = 0;
+        if (cap > 0) outName[0] = L'\0';
+        return false;
+    }
+}
+
+std::string WideToUtf8(const wchar_t* w) {
+    if (!w || w[0] == L'\0') return std::string();
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return std::string();
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+void ParseServerEndpointEnv(std::string& outHost, uint16_t& outPort) {
+    outHost = "127.0.0.1";
+    outPort = net::kDefaultPort;
+    char buf[128] = {};
+    DWORD len = GetEnvironmentVariableA("SPORE_MP_SERVER_ADDR", buf, sizeof(buf));
+    if (len == 0 || len >= sizeof(buf)) return;
+    std::string s(buf, len);
+    const size_t colon = s.rfind(':');
+    if (colon != std::string::npos) {
+        std::string h = s.substr(0, colon);
+        if (!h.empty()) outHost = h;
+        const int p = std::atoi(s.substr(colon + 1).c_str());
+        if (p >= 1024 && p <= 65535) {
+            outPort = static_cast<uint16_t>(p);
+        }
+    } else if (!s.empty()) {
+        outHost = s;
+    }
 }
 
 bool ShouldLocalNpcsIgnoreRemotePlayer(uint32_t playerId, const ga::cCellGame* cg) {
     const auto netSnap = net::GetNetManager().GetStatusSnapshot();
     if (!netSnap.connected) return false;
-    if (netSnap.role == net::NetRole::Client) return true;
+    if (!IsWorldAuthority(netSnap)) return true;
     if (!g_worldSyncEnabled.load(std::memory_order_relaxed)) return true;
     auto it = g_simPlayers.find(playerId);
     if (it == g_simPlayers.end()) return true;
@@ -454,15 +730,22 @@ void PublishSyncSnapshot(uint32_t nowMs) {
     const bool inStage = IsInCellStage();
     const ga::cCellGame* cg = inStage ? GetCellGame() : nullptr;
     const float localExtent = SafeExtentHalf(cg);
+    const auto netSnap = net::GetNetManager().GetStatusSnapshot();
 
     SyncSnapshot snap;
     snap.autoTeleportToHost = g_autoTeleportToHost.load(std::memory_order_relaxed);
     snap.pvpEnabled = g_pvpEnabled.load(std::memory_order_relaxed);
     snap.worldSyncEnabled = g_worldSyncEnabled.load(std::memory_order_relaxed);
+    snap.autoConnectEnabled = g_autoConnectEnabled.load(std::memory_order_relaxed);
+    snap.autoRoomByPlanet = g_autoRoomByPlanet.load(std::memory_order_relaxed);
+    snap.isWorldAuthority = IsWorldAuthority(netSnap);
     snap.localLevelPoints = g_lastLocalLevelPoints;
     snap.localLevelTier = LevelPointsToTier(g_lastLocalLevelPoints);
     snap.worldHostLevelTier = (g_lastRecvWorldLevelPoints >= 0) ? LevelPointsToTier(g_lastRecvWorldLevelPoints) : -1;
     snap.worldTierMatched = g_worldTierMatched;
+    snap.detectedPlanetKey = g_detectedPlanetKey;
+    snap.detectedPlanetName = g_detectedPlanetName;
+    snap.detectedRoomId = g_detectedRoomId;
     snap.worldSyncedCount = static_cast<uint32_t>(g_worldLocalToNet.size());
     snap.statesSent = g_statesSent.load(std::memory_order_relaxed);
     snap.statesRecv = g_statesRecv.load(std::memory_order_relaxed);
@@ -474,6 +757,25 @@ void PublishSyncSnapshot(uint32_t nowMs) {
     snap.worldSnapshotsSent = g_worldSnapshotsSent.load(std::memory_order_relaxed);
     snap.worldSnapshotsRecv = g_worldSnapshotsRecv.load(std::memory_order_relaxed);
     snap.worldInteracts = g_worldInteracts.load(std::memory_order_relaxed);
+    snap.autoSaveEnabled = g_autoSaveEnabled.load(std::memory_order_relaxed);
+    snap.autoSaveIntervalSec = g_autoSaveIntervalSec.load(std::memory_order_relaxed);
+    snap.autoSaveCount = g_autoSaveCount.load(std::memory_order_relaxed);
+    snap.lastAutoSaveOk = g_lastAutoSaveOk.load(std::memory_order_relaxed);
+    const uint32_t lastComp = g_lastAutoSaveCompletedMs.load(std::memory_order_relaxed);
+    snap.msSinceLastAutoSave = (lastComp > 0) ? (nowMs - lastComp) : 0xFFFFFFFFu;
+    if (snap.autoSaveEnabled && snap.autoSaveIntervalSec > 0 && inStage && g_lastAutoSaveAttemptMs > 0) {
+        const uint32_t intervalMs = static_cast<uint32_t>(snap.autoSaveIntervalSec) * 1000u;
+        const uint32_t elapsed = nowMs - g_lastAutoSaveAttemptMs;
+        snap.msUntilNextAutoSave = (elapsed < intervalMs) ? (intervalMs - elapsed) : 0u;
+    } else {
+        snap.msUntilNextAutoSave = 0;
+    }
+    {
+        std::lock_guard<std::mutex> stLock(g_autoSaveStatusMutex);
+        snap.lastAutoSaveStatus = g_lastAutoSaveStatus;
+    }
+    snap.localGalaxyHash = g_localGalaxyHash.load(std::memory_order_relaxed);
+    snap.localGalaxyPlanetCount = g_localGalaxyPlanetCount.load(std::memory_order_relaxed);
 
     snap.players.reserve(g_simPlayers.size());
     for (const auto& [pid, rp] : g_simPlayers) {
@@ -507,14 +809,18 @@ void PublishSyncSnapshot(uint32_t nowMs) {
 
 }  // namespace
 
-void OnSimUpdate(float realDt, float /*simDt*/, ga::Fn_CellDamageOrInteract origDamageFn) {
+void OnSimUpdate(float realDt, float simDt, ga::Fn_CellDamageOrInteract origDamageFn) {
+    EnsureAutoSaveConfigLoaded();
+    TickBackgroundNetwork();
     const uint32_t nowMs = GetTickCount();
-    const auto netSnap = net::GetNetManager().GetStatusSnapshot();
+
+    auto netSnap = net::GetNetManager().GetStatusSnapshot();
     const uint64_t sessionGen = net::GetNetManager().GetSessionGeneration();
+    const uint64_t roomGen = net::GetNetManager().GetRoomGeneration();
     const bool inStage = IsInCellStage();
     ga::cCellGame* cg = inStage ? GetCellGame() : nullptr;
 
-    if (!netSnap.connected || g_lastSessionGen != sessionGen) {
+    if (!netSnap.connected || g_lastSessionGen != sessionGen || g_lastRoomGen != roomGen) {
         if (!g_simPlayers.empty()) {
             for (auto& [pid, rp] : g_simPlayers) {
                 DespawnProxy(cg, rp);
@@ -531,16 +837,88 @@ void OnSimUpdate(float realDt, float /*simDt*/, ga::Fn_CellDamageOrInteract orig
         g_lastLocalLevelPoints = 0;
         g_lastRecvWorldLevelPoints = -1;
         g_worldTierMatched = false;
+        g_wasWorldAuthority = false;
         g_pvpDamageFracAccum = 0.0f;
         g_didAutoTeleport = false;
-        g_wasInCellStage = false;
-        g_lastDead = 0;
-        g_canonicalOrigin = ga::Vec3{0.0f, 0.0f, 0.0f};
-        g_hasSavedEditorCanonicalPos = false;
-        g_restoreCanonicalAfterLevelLoad = false;
-        g_savedEditorCanonicalPos = ga::Vec3{0.0f, 0.0f, 0.0f};
+        if (!netSnap.connected || g_lastSessionGen != sessionGen) {
+            g_wasInCellStage = false;
+            g_lastDead = 0;
+            g_canonicalOrigin = ga::Vec3{0.0f, 0.0f, 0.0f};
+            g_hasSavedEditorCanonicalPos = false;
+            g_restoreCanonicalAfterLevelLoad = false;
+            g_savedEditorCanonicalPos = ga::Vec3{0.0f, 0.0f, 0.0f};
+            g_lastSentRoomId.clear();
+        }
         g_lastSessionGen = sessionGen;
+        g_lastRoomGen = roomGen;
     }
+
+    // Active planet detection & Planet-as-World room binding
+    if (inStage) {
+        g_lastLobbyReturnAttemptMs = 0;
+    }
+    if (inStage && (g_lastRoomCheckMs == 0 || (nowMs - g_lastRoomCheckMs) >= 500u)) {
+        g_lastRoomCheckMs = nowMs;
+        uint32_t pKey = 0;
+        wchar_t wName[96] = {};
+        if (ReadActivePlanetInfoPOD(&pKey, wName, 96)) {
+            std::string utfName = WideToUtf8(wName);
+            const uint32_t cleanStarKey = (pKey & 0x00FFFFFFu);
+            std::string candidate;
+            if (cleanStarKey != 0) {
+                candidate = net::MakeCanonicalStarRoomId(cleanStarKey);
+                if (utfName.empty()) {
+                    utfName = candidate;
+                }
+            } else if (!utfName.empty()) {
+                candidate = net::NormalizeRoomId(utfName);
+            }
+            if (!candidate.empty()) {
+                g_detectedPlanetKey = cleanStarKey;
+                g_detectedPlanetName = utfName;
+                g_detectedRoomId = candidate;
+            }
+        }
+    }
+
+    if (netSnap.connected && netSnap.isDedicatedServer) {
+        std::string manualRoom, manualPlanet;
+        bool hasManual = false;
+        {
+            std::lock_guard<std::mutex> lock(g_manualRoomMutex);
+            if (g_hasPendingManualRoom) {
+                manualRoom = g_pendingManualRoomId;
+                manualPlanet = g_pendingManualPlanetName;
+                g_hasPendingManualRoom = false;
+                hasManual = true;
+            }
+        }
+        if (hasManual) {
+            const std::string norm = net::NormalizeRoomId(manualRoom);
+            if (net::GetNetManager().JoinRoom(norm, manualPlanet.empty() ? norm : manualPlanet, g_detectedPlanetKey)) {
+                g_lastSentRoomId = norm;
+            }
+        } else if (g_autoRoomByPlanet.load(std::memory_order_relaxed) && inStage &&
+                   !g_detectedRoomId.empty() && g_detectedRoomId != g_lastSentRoomId) {
+            const std::string pName = g_detectedPlanetName.empty() ? g_detectedRoomId : g_detectedPlanetName;
+            if (net::GetNetManager().JoinRoom(g_detectedRoomId, pName, g_detectedPlanetKey)) {
+                g_lastSentRoomId = g_detectedRoomId;
+            }
+        }
+    }
+
+    const bool worldAuthority = IsWorldAuthority(netSnap);
+    if (worldAuthority && !g_wasWorldAuthority) {
+        ClearAllWorldProxies(cg);
+        g_worldTierMatched = true;
+        LogMsg("[Sync] Promoted to World Authority for room '%s'", netSnap.currentRoomId.c_str());
+    } else if (!worldAuthority && g_wasWorldAuthority) {
+        g_hasWorldSnapshot = false;
+        g_lastRecvWorldSeq = 0;
+        g_lastRecvWorldLevelPoints = -1;
+        g_worldTierMatched = false;
+    }
+    g_wasWorldAuthority = worldAuthority;
 
     const bool worldSyncOn = g_worldSyncEnabled.load(std::memory_order_relaxed);
     if (!worldSyncOn && (!g_worldEntities.empty() || g_hasWorldSnapshot)) {
@@ -725,18 +1103,20 @@ void OnSimUpdate(float realDt, float /*simDt*/, ga::Fn_CellDamageOrInteract orig
                     }
                 }
 
-                if (netSnap.connected && netSnap.role == net::NetRole::Client &&
+                if (netSnap.connected && !worldAuthority &&
+                    netSnap.worldAuthorityPlayerId != 0 &&
+                    netSnap.worldAuthorityPlayerId != netSnap.localPlayerId &&
                     !g_didAutoTeleport && g_autoTeleportToHost.load(std::memory_order_relaxed)) {
-                    auto hostIt = g_simPlayers.find(1);
-                    if (hostIt != g_simPlayers.end() && hostIt->second.hasState &&
-                        hostIt->second.inCellStage && !hostIt->second.targetDead) {
-                        const int32_t hostDelta = LevelPointsToTier(hostIt->second.targetLevelPoints) - localTier;
+                    auto authIt = g_simPlayers.find(netSnap.worldAuthorityPlayerId);
+                    if (authIt != g_simPlayers.end() && authIt->second.hasState &&
+                        authIt->second.inCellStage && !authIt->second.targetDead) {
+                        const int32_t hostDelta = LevelPointsToTier(authIt->second.targetLevelPoints) - localTier;
                         const ga::Vec3 localCanon = LocalToCanonicalPos(avatar->mTransform.mTranslation, localExtent);
                         const float autoTpThresh = 15.0f * localExtent;
                         if (std::abs(hostDelta) <= kMaxVisibleTierDelta &&
-                            DistSq(localCanon, hostIt->second.targetCanonicalPos) > autoTpThresh * autoTpThresh) {
-                            const float relScale = ComputeRelativeScaleFromExtent(hostIt->second.targetExtentHalf, localExtent);
-                            TeleportLocalAvatarTo(cg, avatar, hostIt->second.targetCanonicalPos, hostDelta, relScale);
+                            DistSq(localCanon, authIt->second.targetCanonicalPos) > autoTpThresh * autoTpThresh) {
+                            const float relScale = ComputeRelativeScaleFromExtent(authIt->second.targetExtentHalf, localExtent);
+                            TeleportLocalAvatarTo(cg, avatar, authIt->second.targetCanonicalPos, hostDelta, relScale);
                         }
                         g_didAutoTeleport = true;
                     }
@@ -847,7 +1227,51 @@ void OnSimUpdate(float realDt, float /*simDt*/, ga::Fn_CellDamageOrInteract orig
                 }
             }
             if (!localInCutscene) {
+                if (!g_wasInCellStage) {
+                    g_stageEnteredMs = nowMs;
+                    if (g_lastAutoSaveAttemptMs == 0) {
+                        g_lastAutoSaveAttemptMs = nowMs;
+                    }
+                }
                 g_wasInCellStage = true;
+            }
+
+            // Periodic & manual Cell Stage autosave on the main game thread
+            {
+                const bool manualReq = g_pendingManualSave.exchange(false, std::memory_order_relaxed);
+                const bool autoOn = g_autoSaveEnabled.load(std::memory_order_relaxed);
+                const int32_t intervalSec = g_autoSaveIntervalSec.load(std::memory_order_relaxed);
+                const bool inCellMode = !IsInGalaxyMenu() &&
+                                        (GetCurrentGameModePOD() == ga::game_mode::kCell);
+                const bool safeAuto = inCellMode && !localInCutscene &&
+                                      !avatar->mDead && !avatar->mDying && avatar->mHP > 0 &&
+                                      cg->mPausedState == 0 && simDt > 0.0f &&
+                                      (nowMs - g_stageEnteredMs) >= 10000u &&
+                                      g_detectedPlanetKey != 0;
+                const bool intervalElapsed =
+                    autoOn && intervalSec > 0 &&
+                    (nowMs - g_lastAutoSaveAttemptMs) >= static_cast<uint32_t>(intervalSec) * 1000u;
+
+                if ((manualReq && inCellMode && !avatar->mDead) || (safeAuto && intervalElapsed)) {
+                    g_lastAutoSaveAttemptMs = nowMs;
+                    const bool saved = CallSporeSaveGamePOD();
+                    g_lastAutoSaveCompletedMs.store(nowMs, std::memory_order_relaxed);
+                    g_lastAutoSaveOk.store(saved, std::memory_order_relaxed);
+                    if (saved) {
+                        const uint32_t n = g_autoSaveCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                        {
+                            std::lock_guard<std::mutex> stLock(g_autoSaveStatusMutex);
+                            g_lastAutoSaveStatus = "OK (#" + std::to_string(n) + ")";
+                        }
+                        LogMsg("[AutoSave] Saved game (#%u, %s)", n, manualReq ? "manual" : "auto");
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> stLock(g_autoSaveStatusMutex);
+                            g_lastAutoSaveStatus = "Skipped (CanSave=false)";
+                        }
+                        LogMsg("[AutoSave] SaveGame returned false (%s)", manualReq ? "manual" : "auto");
+                    }
+                }
             }
         }
     } else {
@@ -858,8 +1282,8 @@ void OnSimUpdate(float realDt, float /*simDt*/, ga::Fn_CellDamageOrInteract orig
         g_wasInCellStage = false;
     }
 
-    // Host-authoritative World Sync (food, interactive objects, NPC creatures)
-    if (netSnap.connected && netSnap.role == net::NetRole::Host && worldSyncOn && inStage && cg) {
+    // World-Authority World Sync (food, interactive objects, NPC creatures)
+    if (netSnap.connected && worldAuthority && worldSyncOn && inStage && cg) {
         ga::cSPCell* avatar = GetCellSafe(cg, cg->mAvatarCellIndex);
 
         if (!worldInteracts.empty()) {
@@ -1001,7 +1425,7 @@ void OnSimUpdate(float realDt, float /*simDt*/, ga::Fn_CellDamageOrInteract orig
                 }
             }
         }
-    } else if (netSnap.connected && netSnap.role == net::NetRole::Client && worldSyncOn) {
+    } else if (netSnap.connected && !worldAuthority && worldSyncOn) {
         const int32_t clientLocalTier = inStage && cg
                                             ? LevelPointsToTier(GetLocalLevelPoints(cg))
                                             : LevelPointsToTier(g_lastLocalLevelPoints);
@@ -1293,9 +1717,10 @@ void OnPreUpdateCells(float dt) {
         }
     }
 
-    // Client-side Host-authoritative World Sync (tier-matched) + rogue foreground suppression
+    // Client-side World Sync (tier-matched) + rogue foreground suppression
     const auto netSnap = net::GetNetManager().GetStatusSnapshot();
-    if (netSnap.connected && netSnap.role == net::NetRole::Client) {
+    const bool worldAuthority = IsWorldAuthority(netSnap);
+    if (netSnap.connected && !worldAuthority) {
         if (g_lastRecvWorldLevelPoints >= 0) {
             g_worldTierMatched = (LevelPointsToTier(g_lastRecvWorldLevelPoints) == localTier);
         }
@@ -1308,7 +1733,7 @@ void OnPreUpdateCells(float dt) {
         }
     }
 
-    if (netSnap.connected && netSnap.role == net::NetRole::Client &&
+    if (netSnap.connected && !worldAuthority &&
         g_worldSyncEnabled.load(std::memory_order_relaxed) &&
         g_hasWorldSnapshot && g_worldTierMatched && avatar) {
         const bool localInCutscene = IsLocalAvatarInCutscene(cg, avatar);
@@ -1541,7 +1966,7 @@ uint32_t FindWorldEntityNetIdByLocalCell(uint32_t cellId) {
 void HandleEatenHook(ga::Fn_sEaten origFn, ga::cSPCell* eater, ga::cSPCell* eaten, int eatType) {
     if (!origFn) return;
     const auto netSnap = net::GetNetManager().GetStatusSnapshot();
-    const bool clientWorldActive = (netSnap.connected && netSnap.role == net::NetRole::Client &&
+    const bool clientWorldActive = (netSnap.connected && !IsWorldAuthority(netSnap) &&
                                     g_worldSyncEnabled.load(std::memory_order_relaxed) &&
                                     g_hasWorldSnapshot && g_worldTierMatched);
     if (clientWorldActive && reinterpret_cast<uintptr_t>(eaten) > 0x10000u) {
@@ -1754,9 +2179,205 @@ bool HandleDeathHook(ga::Fn_CellDeathHandler origFn,
     return res;
 }
 
+void TickBackgroundNetwork() {
+    EnsureAutoSaveConfigLoaded();
+    std::lock_guard<std::mutex> lock(g_bgNetMutex);
+    const uint32_t nowMs = GetTickCount();
+
+    if (!g_checkedLocalGalaxyHash) {
+        g_checkedLocalGalaxyHash = true;
+        const uint32_t h = net::ReadGalaxyMarkerHashW(GetActiveGame0DirW());
+        if (h != 0) {
+            g_localGalaxyHash.store(h, std::memory_order_relaxed);
+        }
+    }
+
+    if (g_autoConnectEnabled.load(std::memory_order_relaxed)) {
+        const auto preSnap = net::GetNetManager().GetStatusSnapshot();
+        if (preSnap.role == net::NetRole::Offline && preSnap.initialized &&
+            (g_lastAutoConnectAttemptMs == 0 || (nowMs - g_lastAutoConnectAttemptMs) >= 5000u)) {
+            g_lastAutoConnectAttemptMs = nowMs;
+            std::string srvHost;
+            uint16_t srvPort = net::kDefaultPort;
+            ParseServerEndpointEnv(srvHost, srvPort);
+            net::GetNetManager().Connect(srvHost, srvPort, "CellPlayer");
+        }
+    }
+
+    std::vector<net::NetManager::IncomingGalaxyTemplate> incomingTemplates;
+    net::GetNetManager().DrainIncomingGalaxyTemplates(incomingTemplates);
+    if (!incomingTemplates.empty()) {
+        const std::wstring cacheDir = net::GetSharedGalaxyCacheDirW();
+        net::EnsureDirRecursiveW(cacheDir);
+        for (const auto& t : incomingTemplates) {
+            if (t.bytes.empty() || t.galaxyHash == 0) continue;
+            net::WriteFileBytesW(cacheDir + L"\\" + HashToHexWide(t.galaxyHash) + L".spg",
+                                 t.bytes.data(), t.bytes.size());
+            net::WriteFileBytesW(cacheDir + L"\\latest.spg", t.bytes.data(), t.bytes.size());
+            LogMsg("[Galaxy] Cached galaxy template 0x%08x (%u planets, %zu bytes)",
+                   t.galaxyHash, t.planetCount, t.bytes.size());
+        }
+    }
+
+    const auto netSnap = net::GetNetManager().GetStatusSnapshot();
+    if (netSnap.connected && netSnap.isDedicatedServer && !netSnap.serverHasGalaxyTemplate &&
+        !g_pendingGalaxyUploadBlob.empty()) {
+        if (net::GetNetManager().UploadGalaxyTemplate(g_pendingGalaxyUploadHash,
+                                                      g_pendingGalaxyUploadPlanets,
+                                                      g_pendingGalaxyUploadBlob.data(),
+                                                      static_cast<uint32_t>(g_pendingGalaxyUploadBlob.size()))) {
+            LogMsg("[Galaxy] Uploaded fresh canonical galaxy 0x%08x (%u planets, %zu bytes) to server",
+                   g_pendingGalaxyUploadHash, g_pendingGalaxyUploadPlanets, g_pendingGalaxyUploadBlob.size());
+            g_pendingGalaxyUploadBlob.clear();
+        }
+    }
+}
+
+void OnFreshGalaxyGenerated(uint16_t planetCount) {
+    const std::wstring game0Dir = GetActiveGame0DirW();
+    std::vector<uint8_t> blob;
+    uint32_t hash = 0;
+    if (!net::PackGalaxyTemplateFromGameDir(game0Dir, planetCount, blob, hash)) {
+        LogMsg("[Galaxy] Failed to pack fresh Game0 template");
+        return;
+    }
+
+    net::WriteGalaxyMarkerHashW(game0Dir, hash);
+    const std::wstring cacheDir = net::GetSharedGalaxyCacheDirW();
+    net::EnsureDirRecursiveW(cacheDir);
+    net::WriteFileBytesW(cacheDir + L"\\" + HashToHexWide(hash) + L".spg", blob.data(), blob.size());
+    net::WriteFileBytesW(cacheDir + L"\\latest.spg", blob.data(), blob.size());
+
+    g_localGalaxyHash.store(hash, std::memory_order_relaxed);
+    g_localGalaxyPlanetCount.store(planetCount, std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lock(g_bgNetMutex);
+        g_pendingGalaxyUploadBlob = std::move(blob);
+        g_pendingGalaxyUploadHash = hash;
+        g_pendingGalaxyUploadPlanets = planetCount;
+    }
+    LogMsg("[Galaxy] Packed canonical galaxy template hash=0x%08x (planets=%u)", hash, planetCount);
+}
+
+void OnGalaxyMenuTick() {
+    const uint32_t nowMs = GetTickCount();
+    g_lastGgeUpdateMs.store(nowMs, std::memory_order_relaxed);
+
+    if (IsInCellStage()) {
+        return;
+    }
+
+    if (!g_simPlayers.empty()) {
+        g_simPlayers.clear();
+    }
+    if (!g_worldEntities.empty() || !g_worldLocalToNet.empty()) {
+        ClearAllWorldProxies(nullptr);
+    }
+    g_pendingDamages.clear();
+    g_pendingTeleportPlayerId.store(0, std::memory_order_relaxed);
+    g_didAutoTeleport = false;
+    g_lastDead = 0;
+    g_pvpDamageFracAccum = 0.0f;
+    g_hasSavedEditorCanonicalPos = false;
+    g_restoreCanonicalAfterLevelLoad = false;
+
+    const auto netSnap = net::GetNetManager().GetStatusSnapshot();
+    if (g_wasInCellStage) {
+        g_wasInCellStage = false;
+        if (netSnap.connected) {
+            net::GetNetManager().SendCellDespawn(0);
+        }
+        LogMsg("[Sync] Returned to Galaxy Main Menu; left active planet session");
+    }
+
+    g_detectedPlanetKey = 0;
+    g_detectedPlanetName.clear();
+    g_detectedRoomId.clear();
+    g_lastRoomCheckMs = 0;
+
+    if (netSnap.connected && netSnap.isDedicatedServer) {
+        std::string manualRoom, manualPlanet;
+        bool hasManual = false;
+        {
+            std::lock_guard<std::mutex> lock(g_manualRoomMutex);
+            if (g_hasPendingManualRoom) {
+                manualRoom = g_pendingManualRoomId;
+                manualPlanet = g_pendingManualPlanetName;
+                g_hasPendingManualRoom = false;
+                hasManual = true;
+            }
+        }
+        if (hasManual) {
+            const std::string norm = net::NormalizeRoomId(manualRoom);
+            if (net::GetNetManager().JoinRoom(norm, manualPlanet.empty() ? norm : manualPlanet, 0)) {
+                g_lastSentRoomId = norm;
+            }
+        } else if (g_autoRoomByPlanet.load(std::memory_order_relaxed)) {
+            if (!netSnap.currentRoomId.empty() && netSnap.currentRoomId != "lobby" &&
+                (g_lastLobbyReturnAttemptMs == 0 || (nowMs - g_lastLobbyReturnAttemptMs) >= 500u)) {
+                g_lastLobbyReturnAttemptMs = nowMs;
+                if (net::GetNetManager().JoinRoom("lobby", "Lobby", 0)) {
+                    g_lastSentRoomId = "lobby";
+                    LogMsg("[Sync] Left planet room '%s' -> returned to 'lobby'",
+                           netSnap.currentRoomId.c_str());
+                }
+            }
+        }
+    }
+
+    if (g_lastMenuSnapPublishMs == 0 || (nowMs - g_lastMenuSnapPublishMs) >= 200u) {
+        g_lastMenuSnapPublishMs = nowMs;
+        PublishSyncSnapshot(nowMs);
+    }
+}
+
+GalaxyHoverInfo ReadGalaxyHoverInfo() {
+    GalaxyHoverPOD pod{};
+    GalaxyHoverInfo info;
+    if (!ReadGalaxyHoverPOD(IsInGalaxyMenu(), &pod)) {
+        return info;
+    }
+    info.inGalaxyMenu = pod.inGalaxyMenu;
+    info.hasHoveredPlanet = pod.hasHoveredPlanet;
+    info.isSelectedPending = pod.isSelectedPending;
+    info.isSaved = pod.isSaved;
+    info.starKey = pod.starKey;
+    info.stageLevel = pod.stageLevel;
+    info.planetName = WideToUtf8(pod.planetName);
+    info.starName = WideToUtf8(pod.starName);
+    if (pod.starKey != 0) {
+        info.roomId = net::MakeCanonicalStarRoomId(pod.starKey);
+    } else if (!info.planetName.empty()) {
+        info.roomId = net::NormalizeRoomId(info.planetName);
+    } else if (!info.starName.empty()) {
+        info.roomId = net::NormalizeRoomId(info.starName);
+    }
+    return info;
+}
+
 SyncSnapshot GetSyncSnapshot() {
-    std::lock_guard<std::mutex> lock(g_snapMutex);
-    return g_cachedSnap;
+    EnsureAutoSaveConfigLoaded();
+    SyncSnapshot copy;
+    {
+        std::lock_guard<std::mutex> lock(g_snapMutex);
+        copy = g_cachedSnap;
+    }
+    copy.autoSaveEnabled = g_autoSaveEnabled.load(std::memory_order_relaxed);
+    copy.autoSaveIntervalSec = g_autoSaveIntervalSec.load(std::memory_order_relaxed);
+    copy.autoSaveCount = g_autoSaveCount.load(std::memory_order_relaxed);
+    copy.lastAutoSaveOk = g_lastAutoSaveOk.load(std::memory_order_relaxed);
+    const uint32_t lastComp = g_lastAutoSaveCompletedMs.load(std::memory_order_relaxed);
+    copy.msSinceLastAutoSave = (lastComp > 0) ? (GetTickCount() - lastComp) : 0xFFFFFFFFu;
+    copy.localGalaxyHash = g_localGalaxyHash.load(std::memory_order_relaxed);
+    if (copy.localGalaxyPlanetCount == 0) {
+        copy.localGalaxyPlanetCount = g_localGalaxyPlanetCount.load(std::memory_order_relaxed);
+    }
+    {
+        std::lock_guard<std::mutex> stLock(g_autoSaveStatusMutex);
+        copy.lastAutoSaveStatus = g_lastAutoSaveStatus;
+    }
+    return copy;
 }
 
 void SetAutoTeleportToHost(bool v) {
@@ -1773,6 +2394,42 @@ void SetWorldSyncEnabled(bool enabled) {
 
 void RequestTeleportToPlayer(uint32_t playerId) {
     g_pendingTeleportPlayerId.store(playerId, std::memory_order_relaxed);
+}
+
+void SetAutoConnectEnabled(bool v) {
+    g_autoConnectEnabled.store(v, std::memory_order_relaxed);
+}
+
+void SetAutoRoomByPlanet(bool v) {
+    g_autoRoomByPlanet.store(v, std::memory_order_relaxed);
+}
+
+void RequestManualRoomJoin(const std::string& roomId, const std::string& planetName) {
+    g_autoRoomByPlanet.store(false, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_manualRoomMutex);
+    g_pendingManualRoomId = roomId;
+    g_pendingManualPlanetName = planetName;
+    g_hasPendingManualRoom = true;
+}
+
+void SetAutoSaveEnabled(bool v) {
+    EnsureAutoSaveConfigLoaded();
+    g_autoSaveEnabled.store(v, std::memory_order_relaxed);
+}
+
+void SetAutoSaveIntervalSec(int sec) {
+    EnsureAutoSaveConfigLoaded();
+    if (sec <= 0) {
+        g_autoSaveEnabled.store(false, std::memory_order_relaxed);
+    } else {
+        const int clamped = (std::max)(10, (std::min)(3600, sec));
+        g_autoSaveIntervalSec.store(clamped, std::memory_order_relaxed);
+        g_autoSaveEnabled.store(true, std::memory_order_relaxed);
+    }
+}
+
+void RequestManualSaveNow() {
+    g_pendingManualSave.store(true, std::memory_order_relaxed);
 }
 
 }  // namespace spore_mp::game::sync
